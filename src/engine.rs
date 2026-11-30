@@ -16,6 +16,8 @@ pub enum Key {
     Enter,
     Tab,
     Escape,
+    /// Delete on a highlighted suggestion forgets that saved word (a typo that got learned).
+    Delete,
     Up,
     Down,
     Left,
@@ -386,6 +388,8 @@ impl Engine {
                 Action::Swallow
             }
             Key::Escape => Action::Pass,
+            Key::Delete if self.nav && self.popup_visible() => self.forget_selected(ctx),
+            Key::Delete => Action::Pass,
             Key::Up if self.popup_visible() => {
                 if !self.nav {
                     self.nav = true;
@@ -409,6 +413,16 @@ impl Engine {
                 Action::Pass
             }
         }
+    }
+
+    /// Forget the highlighted suggestion's word (a typo that got saved) and rebuild the list without it.
+    fn forget_selected(&mut self, ctx: Ctx) -> Action {
+        if let Some(s) = self.suggestions.get(self.selected) {
+            self.learned.forget(&s.label);
+        }
+        self.refresh(ctx);
+        self.popup_version += 1;
+        Action::Swallow
     }
 
     /// Pick suggestion `i` (keyboard or mouse).
@@ -534,8 +548,21 @@ impl Engine {
                 Some(d) if d.known(&w) => (true, 0),
                 // Odd-looking unknown words need one more day of evidence (arabizi has its own spelling rules).
                 Some(d) if !arabizi_word && d.shape_poor(&w) => (false, 3),
+                // One edit from a real word is most likely a typo of it: needs the most evidence.
+                Some(d) if !arabizi_word && d.near_real_word(&w) => (false, 4),
                 _ => (false, 2),
             };
+            // New English words Windows calls misspelled are most likely typos: don't even put them on
+            // probation. (Already-saved words and "Add to dictionary" / undo-autocorrect are unaffected.)
+            if !known
+                && !arabizi_word
+                && self.learned.get(&w) == 0
+                && self.dict_for(&w, Ctx::default()).is_some_and(|d| d.lang == Lang::En)
+                && self.system_knows.is_some()
+                && !self.system_knows(&w, Lang::En)
+            {
+                return;
+            }
             self.learned.note(&w, known, days);
         }
     }
@@ -771,6 +798,51 @@ mod tests {
         assert_eq!(e.selected, 1);
         let want = e.suggestions[1].insert.clone() + " ";
         assert_eq!(e.key(Key::Enter, Ctx::default()), Action::Send(vec![Out::Text(want)]));
+    }
+
+    #[test]
+    fn delete_forgets_highlighted_saved_word() {
+        let mut e = engine();
+        e.learned.accept("thzzy");
+        typ(&mut e, "thz");
+        assert!(e.suggestions.iter().any(|s| s.label == "thzzy"));
+        assert_eq!(e.key(Key::Delete, Ctx::default()), Action::Pass, "Delete without navigating is untouched");
+        e.key(Key::Up, Ctx::default());
+        let i = e.suggestions.iter().position(|s| s.label == "thzzy").unwrap();
+        e.selected = i;
+        assert_eq!(e.key(Key::Delete, Ctx::default()), Action::Swallow);
+        assert!(!e.suggestions.iter().any(|s| s.label == "thzzy"));
+        assert_eq!(e.learned.get("thzzy"), 0);
+    }
+
+    #[test]
+    fn windows_misspelled_words_are_never_learned() {
+        let mut e = engine();
+        e.system_knows = Some(Box::new(|w, _| w == "zorblax"));
+        for day in 0..6 {
+            e.learned.day = 20_000 + day;
+            e.learn("spotifst");
+            e.learn("zorblax");
+        }
+        assert_eq!(e.learned.get("spotifst"), 0);
+        assert!(!e.learned.serialize().contains("spotifst"), "not even on probation");
+        assert!(e.learned.get("zorblax") > 0, "words Windows accepts still learn");
+        e.learned.accept("spotifst");
+        e.learn("spotifst");
+        assert!(e.learned.get("spotifst") > 0, "explicitly accepted words keep working");
+    }
+
+    #[test]
+    fn near_typo_of_real_word_needs_four_days() {
+        let mut e = engine();
+        for day in 0..3 {
+            e.learned.day = 20_000 + day;
+            e.learn("friendd");
+        }
+        assert_eq!(e.learned.get("friendd"), 0, "still on probation after 3 days");
+        e.learned.day = 20_003;
+        e.learn("friendd");
+        assert!(e.learned.get("friendd") > 0);
     }
 
     #[test]

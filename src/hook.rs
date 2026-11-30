@@ -179,6 +179,8 @@ fn on_key_down(k: &KBDLLHOOKSTRUCT) -> bool {
         VK_DOWN if plain && !shift => Key::Down,
         VK_LEFT if plain && !shift => Key::Left,
         VK_RIGHT if plain && !shift => Key::Right,
+        // Delete only matters while the popup is being navigated; otherwise it passes through untouched.
+        VK_DELETE if plain && !shift => return run("key Delete", |e, ctx| e.key(Key::Delete, ctx)),
         VK_DELETE | VK_INSERT => return false,
         VK_LWIN | VK_RWIN | VK_APPS => return false,
         _ if (vk.0 >= VK_F1.0 && vk.0 <= VK_F24.0) || vk == VK_ESCAPE => return false,

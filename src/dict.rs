@@ -11,6 +11,9 @@ const AR_WORDS: &str = include_str!("../data/ar_50k.txt");
 const LEARN_BOOST: u64 = 40_000;
 /// Learned words not in the dictionary show up as suggestions (and stop being underlined) after this many uses.
 pub const LEARN_SUGGEST_MIN: u32 = 2;
+/// Count at which a learned word that looks like a typo of a real word is trusted anyway
+/// (explicitly accepted words start here).
+pub const TRUSTED_COUNT: u32 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Lang {
@@ -122,6 +125,8 @@ pub struct Learned {
     seen: HashMap<String, u32>,
     /// Unknown words on probation: only learned after showing up on several different days.
     pending: HashMap<String, Pending>,
+    /// Words the user told us to forget: never learned again unless explicitly accepted.
+    blocked: std::collections::HashSet<String>,
     /// "Today", overridable so tests can move the clock.
     pub day: u32,
     pub dirty: bool,
@@ -146,7 +151,7 @@ fn today() -> u32 {
 
 impl Default for Learned {
     fn default() -> Self {
-        Learned { counts: HashMap::new(), seen: HashMap::new(), pending: HashMap::new(), day: today(), dirty: false }
+        Learned { counts: HashMap::new(), seen: HashMap::new(), pending: HashMap::new(), blocked: Default::default(), day: today(), dirty: false }
     }
 }
 
@@ -183,6 +188,9 @@ impl Learned {
     /// on probation and is only learned once seen on `days_needed` different days.
     pub fn note(&mut self, w: &str, known: bool, days_needed: u32) {
         let k = norm_key(w);
+        if self.blocked.contains(&k) {
+            return;
+        }
         if known || self.counts.contains_key(&k) {
             self.bump(&k);
             return;
@@ -206,9 +214,19 @@ impl Learned {
     pub fn accept(&mut self, w: &str) {
         let k = norm_key(w);
         self.pending.remove(&k);
+        self.blocked.remove(&k);
         self.seen.insert(k.clone(), self.day);
         let c = self.counts.entry(k).or_insert(0);
-        *c = (*c).max(LEARN_SUGGEST_MIN + 1);
+        *c = (*c).max(TRUSTED_COUNT);
+        self.dirty = true;
+    }
+    /// The user says this word is wrong (a saved typo): drop it and never learn it again.
+    pub fn forget(&mut self, w: &str) {
+        let k = norm_key(w);
+        self.counts.remove(&k);
+        self.seen.remove(&k);
+        self.pending.remove(&k);
+        self.blocked.insert(k);
         self.dirty = true;
     }
     /// Forget stale one-off words and abandoned probation entries. Call before saving.
@@ -230,7 +248,9 @@ impl Learned {
             let mut it = line.split_whitespace();
             let (Some(w), Some(a)) = (it.next(), it.next()) else { continue };
             let Ok(a) = a.parse::<u32>() else { continue };
-            if let Some(w) = w.strip_prefix('?') {
+            if let Some(w) = w.strip_prefix('!') {
+                l.blocked.insert(w.to_string());
+            } else if let Some(w) = w.strip_prefix('?') {
                 let days = it.next().and_then(|x| x.parse().ok()).unwrap_or(1);
                 let last = it.next().and_then(|x| x.parse().ok()).unwrap_or(l.day);
                 l.pending.insert(w.to_string(), Pending { count: a, days, last });
@@ -251,6 +271,9 @@ impl Learned {
         let mut p: Vec<_> = self.pending.iter().collect();
         p.sort_by(|a, b| b.1.count.cmp(&a.1.count).then(a.0.cmp(b.0)));
         out.extend(p.iter().map(|(w, p)| format!("?{w} {} {} {}\n", p.count, p.days, p.last)));
+        let mut b: Vec<_> = self.blocked.iter().collect();
+        b.sort();
+        out.extend(b.iter().map(|w| format!("!{w} 0\n")));
         out
     }
 }
@@ -428,6 +451,14 @@ impl Dict {
         false
     }
 
+    /// English only: not a dictionary word but one edit from one ("spotifst", "friendd"), so most likely a typo of it.
+    pub fn near_real_word(&self, w: &str) -> bool {
+        self.lang == Lang::En
+            && w.chars().count() >= 4
+            && !self.index.contains_key(&norm_key(w))
+            && !self.fixes(w, &Learned::default()).is_empty()
+    }
+
     pub fn freq(&self, w: &str) -> Option<u64> {
         self.index.get(&norm_key(w)).map(|&i| self.entries[i].freq)
     }
@@ -455,6 +486,8 @@ impl Dict {
                 && w.starts_with(&p)
                 && !self.index.contains_key(w)
                 && Lang::of_word(w).is_none_or(|l| l == self.lang)
+                // A saved word that looks like a typo of a real one stays hidden unless clearly wanted.
+                && (c >= TRUSTED_COUNT || !self.near_real_word(w))
             {
                 scored.push((c as u64 * LEARN_BOOST, w.clone()));
             }
@@ -635,6 +668,41 @@ mod tests {
         assert_eq!(d.complete("spo", 3, &l).len(), 1);
         l.bump("spotifast");
         assert!(d.complete("spo", 3, &l).iter().any(|(_, w)| w == "spotifast"));
+    }
+
+    #[test]
+    fn saved_typo_of_real_word_is_not_suggested() {
+        let d = Dict::from_list(Lang::En, &[("friend", 100), ("friends", 50)]);
+        let mut l = Learned::default();
+        for _ in 0..5 {
+            l.bump("friendd");
+            l.bump("zorblax");
+        }
+        let got: Vec<String> = d.complete("frie", 5, &l).into_iter().map(|(_, w)| w).collect();
+        assert!(!got.contains(&"friendd".to_string()), "typo of 'friend' hidden: {got:?}");
+        assert!(d.complete("zor", 5, &l).iter().any(|(_, w)| w == "zorblax"), "real new words still suggest");
+        for _ in 0..4 {
+            l.bump("friendd");
+        }
+        assert!(d.complete("frie", 5, &l).iter().any(|(_, w)| w == "friendd"), "heavy use wins eventually");
+    }
+
+    #[test]
+    fn forgotten_word_is_gone_and_stays_gone() {
+        let d = Dict::from_list(Lang::En, &[("spot", 100)]);
+        let mut l = Learned::default();
+        l.accept("spotifst");
+        assert!(d.complete("spo", 3, &l).iter().any(|(_, w)| w == "spotifst"));
+        l.forget("spotifst");
+        assert!(!d.complete("spo", 3, &l).iter().any(|(_, w)| w == "spotifst"));
+        l.note("spotifst", false, 1);
+        assert_eq!(l.get("spotifst"), 0, "blocked words aren't re-learned");
+        let l2 = Learned::parse(&l.serialize());
+        let mut l2 = l2;
+        l2.note("spotifst", false, 1);
+        assert_eq!(l2.get("spotifst"), 0, "block survives the file");
+        l2.accept("spotifst");
+        assert!(l2.get("spotifst") > 0, "explicit accept lifts the block");
     }
 
     #[test]
