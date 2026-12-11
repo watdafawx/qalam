@@ -1,4 +1,5 @@
-//! Where is the text caret on screen? Tries the classic Win32 caret, then MSAA (Chrome, Electron...).
+//! Where is the text caret on screen? Tries the classic Win32 caret, then MSAA (Chrome, Electron...),
+//! then UI Automation.
 
 use std::ffi::c_void;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
@@ -26,6 +27,10 @@ pub fn caret_rect() -> (RECT, &'static str) {
         if let Some(r) = uia_caret() {
             LAST.set((fg.0 as isize, r));
             return (r, "uia");
+        }
+        // Not remembered in LAST: it is only an estimate.
+        if let Some(r) = box_caret(fg) {
+            return (r, "box");
         }
         let (h, r) = LAST.get();
         if h == fg.0 as isize && r.bottom > r.top {
@@ -110,8 +115,7 @@ thread_local! {
     static UIA: std::cell::RefCell<Option<windows::Win32::UI::Accessibility::IUIAutomation>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Caret via UI Automation (Chromium/Electron apps that don't expose the classic caret).
-fn uia_caret() -> Option<RECT> {
+fn focused_element() -> Option<windows::Win32::UI::Accessibility::IUIAutomationElement> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
     use windows::Win32::UI::Accessibility::*;
     unsafe {
@@ -121,7 +125,43 @@ fn uia_caret() -> Option<RECT> {
             }
             u.clone()
         })?;
-        let el = auto.GetFocusedElement().ok()?;
+        auto.GetFocusedElement().ok()
+    }
+}
+
+/// Rough caret for AccessKit apps (Discord's Rust client): they give the text but no character
+/// positions, so take the text box's rectangle and guess how far along the line the caret is.
+fn box_caret(fg: HWND) -> Option<RECT> {
+    use windows::Win32::UI::Accessibility::*;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    unsafe {
+        let el = focused_element()?;
+        if el.CurrentControlType().ok()? != UIA_EditControlTypeId || el.CurrentFrameworkId().ok()?.to_string() != "AccessKit" {
+            return None;
+        }
+        let b = el.CurrentBoundingRectangle().ok()?;
+        if b.right <= b.left || b.bottom <= b.top {
+            return None;
+        }
+        let before = (|| {
+            let tp: IUIAutomationTextPattern = el.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
+            let r = tp.GetSelection().ok()?.GetElement(0).ok()?;
+            r.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -500).ok()?;
+            Some(r.GetText(500).ok()?.to_string())
+        })()
+        .unwrap_or_default();
+        let chars = before.rsplit('\n').next().unwrap_or_default().chars().count() as i32;
+        // About 7.5px per character at 100% scaling; the remainder approximates line wrapping.
+        let x = b.left + (chars * GetDpiForWindow(fg).max(96) as i32 * 15 / 192) % (b.right - b.left);
+        Some(RECT { left: x, top: b.top, right: x + 1, bottom: b.bottom })
+    }
+}
+
+/// Caret via UI Automation (Chromium/Electron apps that don't expose the classic caret).
+fn uia_caret() -> Option<RECT> {
+    use windows::Win32::UI::Accessibility::*;
+    unsafe {
+        let el = focused_element()?;
         let tp2: IUIAutomationTextPattern2 = el.GetCurrentPatternAs(UIA_TextPattern2Id).ok()?;
         let mut active = windows::core::BOOL(0);
         let caret = tp2.GetCaretRange(&mut active).ok()?;
