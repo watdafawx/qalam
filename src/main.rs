@@ -114,6 +114,8 @@ pub struct Shared {
     /// What's on screen in the popup: its frame and each item's box + label (screen pixels).
     pub popup_items: Mutex<PopupItems>,
     pub password: AtomicBool,
+    /// Browser focus is on something that takes no typing (a 3D canvas, a game, a video): stay out of the keys.
+    pub no_text: AtomicBool,
     pub disabled: AtomicBool,
     /// Foreground app is in replacements_only_apps (terminals): text replacement only.
     pub replacements_only: AtomicBool,
@@ -276,6 +278,7 @@ fn main() {
         popup_hwnd: AtomicIsize::new(0),
         popup_items: Mutex::new(PopupItems::default()),
         password: AtomicBool::new(false),
+        no_text: AtomicBool::new(false),
         disabled: AtomicBool::new(false),
         replacements_only: AtomicBool::new(false),
         fullscreen: AtomicBool::new(false),
@@ -522,6 +525,7 @@ fn on_foreground(hwnd: HWND) {
         caret::wake_accessibility(hwnd);
     }
     s.password.store(false, Ordering::Relaxed);
+    s.no_text.store(false, Ordering::Relaxed);
     if !ours {
         hook::spell(spell::Job::Dirty { hide: true });
         hook::spell(spell::Job::Sync { epoch });

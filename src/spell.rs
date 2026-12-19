@@ -138,6 +138,7 @@ fn run(rx: Receiver<Job>) {
         if due.is_some_and(|d| Instant::now() >= d) || periodic {
             due = None;
             last_scan = Instant::now();
+            update_no_text(&auto);
             if !underline_on() {
                 ranges.clear();
                 set_squiggles(vec![]);
@@ -214,8 +215,45 @@ unsafe fn caret_range(el: &IUIAutomationElement, tp: &IUIAutomationTextPattern) 
     }
 }
 
+/// Is the focused element in a Chromium page something you can't type words into (a 3D canvas, a game, a video)?
+/// Only answers `true` when Chromium's accessibility tree is awake (framework "Chrome") and the element has no
+/// text-box traits, so a sleeping tree never silences a real text box.
+fn focus_takes_no_text(auto: &IUIAutomation) -> Option<bool> {
+    unsafe {
+        let el = auto.GetFocusedElement().ok()?;
+        if el.CurrentFrameworkId().ok()?.to_string() != "Chrome" {
+            return Some(false);
+        }
+        let ct = el.CurrentControlType().ok()?;
+        let writable_value = el
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .is_ok_and(|v| v.CurrentIsReadOnly().is_ok_and(|b| !b.as_bool()));
+        // A text box (or contenteditable) reports a caret/selection range; a page's root document doesn't.
+        let has_caret = el
+            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            .ok()
+            .and_then(|tp| tp.GetSelection().ok())
+            .is_some_and(|sel| sel.Length().is_ok_and(|n| n > 0));
+        let no_text = ct != UIA_EditControlTypeId && ct != UIA_ComboBoxControlTypeId && !writable_value && !has_caret;
+        crate::dlog(|| format!("focus element: control_type={} value_rw={writable_value} caret={has_caret} -> no_text={no_text}", ct.0));
+        Some(no_text)
+    }
+}
+
+/// Keep `Shared::no_text` in step with what the browser has focused. Silencing it also clears the popup.
+fn update_no_text(auto: &IUIAutomation) {
+    let s = shared();
+    let in_browser = caret::is_browser(unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() });
+    let now = in_browser && focus_takes_no_text(auto).unwrap_or(false);
+    if s.no_text.swap(now, Ordering::Relaxed) != now && now {
+        lock(&s.engine).reset(false);
+        post_ui(crate::WM_APP_POPUP);
+    }
+}
+
 /// Read the current line left of the caret and hand it to the engine.
 fn do_sync(auto: &IUIAutomation, epoch: u64) {
+    update_no_text(auto);
     let read = (|| unsafe {
         let (el, tp) = focused_text(auto)?;
         // Read-only (page text, sliders, players): not a text box, nothing to resume.

@@ -229,7 +229,7 @@ unsafe extern "system" fn kb_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
     unsafe {
         if code >= 0 {
             let k = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-            if k.dwExtraInfo != MAGIC && active() {
+            if k.dwExtraInfo != MAGIC && active() && !shared().no_text.load(Ordering::Relaxed) {
                 let msg = wparam.0 as u32;
                 if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
                     if on_key_down(k) {
