@@ -215,14 +215,14 @@ unsafe fn caret_range(el: &IUIAutomationElement, tp: &IUIAutomationTextPattern) 
     }
 }
 
-/// Is the focused element in a Chromium page something you can't type words into (a 3D canvas, a game, a video)?
-/// Only answers `true` when Chromium's accessibility tree is awake (framework "Chrome") and the element has no
-/// text-box traits, so a sleeping tree never silences a real text box.
+/// Is the focused element in a Chromium or Firefox page something you can't type words into (a 3D canvas, a game,
+/// a video)? Only answers `true` when the browser's accessibility tree is awake (framework "Chrome" / "Gecko") and
+/// the element has no text-box traits, so a sleeping tree never silences a real text box.
 fn focus_takes_no_text(auto: &IUIAutomation) -> Option<bool> {
     unsafe {
         let el = auto.GetFocusedElement().ok()?;
         let fw = el.CurrentFrameworkId().ok()?.to_string();
-        if fw != "Chrome" {
+        if fw != "Chrome" && fw != "Gecko" {
             crate::dlog(|| format!("focus element: framework={fw:?} control_type={:?} -> no_text=false", el.CurrentControlType().map(|c| c.0)));
             return Some(false);
         }
