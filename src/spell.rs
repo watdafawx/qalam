@@ -221,7 +221,9 @@ unsafe fn caret_range(el: &IUIAutomationElement, tp: &IUIAutomationTextPattern) 
 fn focus_takes_no_text(auto: &IUIAutomation) -> Option<bool> {
     unsafe {
         let el = auto.GetFocusedElement().ok()?;
-        if el.CurrentFrameworkId().ok()?.to_string() != "Chrome" {
+        let fw = el.CurrentFrameworkId().ok()?.to_string();
+        if fw != "Chrome" {
+            crate::dlog(|| format!("focus element: framework={fw:?} control_type={:?} -> no_text=false", el.CurrentControlType().map(|c| c.0)));
             return Some(false);
         }
         let ct = el.CurrentControlType().ok()?;
@@ -234,17 +236,32 @@ fn focus_takes_no_text(auto: &IUIAutomation) -> Option<bool> {
             .ok()
             .and_then(|tp| tp.GetSelection().ok())
             .is_some_and(|sel| sel.Length().is_ok_and(|n| n > 0));
-        let no_text = ct != UIA_EditControlTypeId && ct != UIA_ComboBoxControlTypeId && !writable_value && !has_caret;
+        let no_text = classify_no_text(ct.0, writable_value, has_caret);
         crate::dlog(|| format!("focus element: control_type={} value_rw={writable_value} caret={has_caret} -> no_text={no_text}", ct.0));
         Some(no_text)
     }
+}
+
+/// UIA control types: Edit, ComboBox, Document.
+const CT_EDIT: i32 = 50004;
+const CT_COMBO: i32 = 50003;
+const CT_DOCUMENT: i32 = 50030;
+
+/// Pure decision behind `focus_takes_no_text`. A page's root document also reports a selection whenever the user
+/// drags across page text (mouse-look in a 3D scene, say), so a selection there never makes it a text box.
+fn classify_no_text(control_type: i32, writable_value: bool, has_selection: bool) -> bool {
+    if control_type == CT_EDIT || control_type == CT_COMBO || writable_value {
+        return false;
+    }
+    control_type == CT_DOCUMENT || !has_selection
 }
 
 /// Keep `Shared::no_text` in step with what the browser has focused. Silencing it also clears the popup.
 fn update_no_text(auto: &IUIAutomation) {
     let s = shared();
     let in_browser = caret::is_browser(unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() });
-    let now = in_browser && focus_takes_no_text(auto).unwrap_or(false);
+    // A failed read (busy page, focus in transit) keeps the last answer instead of flipping it.
+    let now = if in_browser { focus_takes_no_text(auto).unwrap_or_else(|| s.no_text.load(Ordering::Relaxed)) } else { false };
     if s.no_text.swap(now, Ordering::Relaxed) != now && now {
         lock(&s.engine).reset(false);
         post_ui(crate::WM_APP_POPUP);
@@ -451,5 +468,18 @@ mod tests {
         let t = super::tokens("teh @bob see http://exmple.com and becuse #chanel it's 'quoted' x");
         let words: Vec<_> = t.iter().map(|(_, w)| w.as_str()).collect();
         assert_eq!(words, vec!["teh", "see", "and", "becuse", "it's", "quoted"]);
+    }
+
+    #[test]
+    fn canvas_and_page_focus_take_no_text() {
+        use super::{CT_COMBO, CT_DOCUMENT, CT_EDIT, classify_no_text as no_text};
+        assert!(no_text(50033, false, false), "plain pane / canvas");
+        assert!(no_text(CT_DOCUMENT, false, false), "page document");
+        // Dragging across page text selects it, but that is still not a text box.
+        assert!(no_text(CT_DOCUMENT, false, true), "page document with a text selection");
+        assert!(!no_text(CT_EDIT, false, false), "input / textarea");
+        assert!(!no_text(CT_COMBO, false, false));
+        assert!(!no_text(50026, false, true), "contenteditable group with a caret");
+        assert!(!no_text(CT_DOCUMENT, true, true), "writable document (designMode)");
     }
 }
