@@ -42,7 +42,8 @@ Turn off Windows' own "Show text suggestions when typing on the physical keyboar
 - **Replacements**: type a trigger, then space/Enter/punctuation. Tick **Secret** for passwords and IDs:
   they're encrypted with your Windows login (DPAPI) and never shown again.
 - **Smart replacements**: select Time, Date or Math in Replacements to change its trigger and format.
-  `!time` uses local time (`%H:%M` or try `%I:%M %p`), and `!date` uses `%Y-%m-%d` (try `%d/%m/%Y`).
+  Choose a preset such as **3:45 PM (recommended)** for `!time` or **21/12/2026** for `!date`, then click **Save**.
+  Choose **Custom** to edit the format directly.
   Finish `!!4x5`, `!!4*5` or `!!(2.5+1)*2` with space, Tab or Enter. Keep expressions space-free.
   Math uses floating-point arithmetic. Choose `auto` or 0–12 decimal places.
 - **Highlight corrections**: the corrected word flashes for 250 ms, then fades out.

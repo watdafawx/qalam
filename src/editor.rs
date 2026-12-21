@@ -19,6 +19,28 @@ const ID_SECRET: i32 = 103;
 const ID_NEW: i32 = 104;
 const ID_SAVE: i32 = 105;
 const ID_DELETE: i32 = 106;
+const ID_PRESET: i32 = 107;
+
+const PRESETS: [&[(&str, &str)]; 3] = [
+    &[
+        ("3:45 PM (recommended)", "%-I:%M %p"),
+        ("03:45 PM", "%I:%M %p"),
+        ("3:45 pm", "%-I:%M %P"),
+        ("3:45:09 PM", "%-I:%M:%S %p"),
+        ("15:45", "%H:%M"),
+        ("15:45:09", "%H:%M:%S"),
+    ],
+    &[
+        ("2026-12-21", "%Y-%m-%d"),
+        ("21/12/2026", "%d/%m/%Y"),
+        ("12/21/2026", "%m/%d/%Y"),
+        ("21 Dec 2026", "%d %b %Y"),
+        ("December 21, 2026", "%B %-d, %Y"),
+        ("Monday, 21 December 2026", "%A %-d %B %Y"),
+    ],
+    &[("Automatic", "auto"), ("Whole number", "0"), ("1 decimal place", "1"),
+      ("2 decimal places", "2"), ("3 decimal places", "3"), ("4 decimal places", "4")],
+];
 
 const HINT_DEFAULT: &str =
     "Type the trigger then space, Enter or punctuation in any app. Secrets are encrypted with your Windows login.";
@@ -35,6 +57,7 @@ struct Editor {
     trigger: HWND,
     text: HWND,
     secret: HWND,
+    preset: HWND,
     new: HWND,
     save: HWND,
     delete: HWND,
@@ -201,6 +224,8 @@ unsafe fn create(h: HWND) {
             0,
             ID_SECRET,
         );
+        let preset = child(h, w!("COMBOBOX"), "", CBS_DROPDOWNLIST as u32 | WS_TABSTOP.0 | WS_VSCROLL.0, 0, ID_PRESET);
+        let _ = ShowWindow(preset, SW_HIDE);
         let l2 = child(h, static_, "Replace with", 0, 0, 0);
         let text = child(
             h,
@@ -214,7 +239,7 @@ unsafe fn create(h: HWND) {
         let new = child(h, button, "New", WS_TABSTOP.0, 0, ID_NEW);
         let save = child(h, button, "Save", (BS_DEFPUSHBUTTON as u32) | WS_TABSTOP.0, 0, ID_SAVE);
         let delete = child(h, button, "Delete", WS_TABSTOP.0, 0, ID_DELETE);
-        for c in [list, l1, trigger, secret, l2, text, hint, new, save, delete] {
+        for c in [list, l1, trigger, secret, preset, l2, text, hint, new, save, delete] {
             SendMessageW(c, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
         }
         ED.set(Some(Editor {
@@ -223,6 +248,7 @@ unsafe fn create(h: HWND) {
             trigger,
             text,
             secret,
+            preset,
             new,
             save,
             delete,
@@ -267,7 +293,10 @@ unsafe fn layout(h: HWND) {
             let mut y = m + list_h + m;
             mv(e.labels[0], m, y + px(4.0), label_w, row_h);
             mv(e.trigger, m + label_w, y, px(200.0), row_h);
-            mv(e.secret, m + label_w + px(216.0), y, cw - m - (m + label_w + px(216.0)), row_h);
+            let x = m + label_w + px(216.0);
+            mv(e.secret, x, y, cw - m - x, row_h);
+            mv(e.preset, x, y, cw - m - x, px(220.0));
+            SendMessageW(e.preset, CB_SETDROPPEDWIDTH, Some(WPARAM(px(260.0) as usize)), None);
             y += row_h + px(10.0);
             mv(e.labels[1], m, y + px(4.0), label_w, row_h);
             mv(e.text, m + label_w, y, cw - 2 * m - label_w, text_h);
@@ -377,12 +406,27 @@ fn select_row(i: i32) {
     }
 }
 
+fn sync_preset(e: &Editor, i: usize) {
+    let fmt = get_text(e.text);
+    let index = PRESETS[i].iter().position(|p| p.1 == fmt).unwrap_or(PRESETS[i].len());
+    unsafe { SendMessageW(e.preset, CB_SETCURSEL, Some(WPARAM(index)), None); }
+}
+
 fn update_buttons() {
     ED.with_borrow(|e| {
         let Some(e) = e else { return };
         unsafe {
             let _ = EnableWindow(e.delete, e.editing.is_some() && e.smart.is_none());
-            let _ = EnableWindow(e.secret, e.smart.is_none());
+            let _ = ShowWindow(e.secret, if e.smart.is_none() { SW_SHOW } else { SW_HIDE });
+            let _ = ShowWindow(e.preset, if e.smart.is_some() { SW_SHOW } else { SW_HIDE });
+            if let Some(i) = e.smart {
+                SendMessageW(e.preset, CB_RESETCONTENT, None, None);
+                for label in PRESETS[i].iter().map(|p| p.0).chain(["Custom"]) {
+                    let s = wide(label);
+                    SendMessageW(e.preset, CB_ADDSTRING, None, Some(LPARAM(s.as_ptr() as isize)));
+                }
+                sync_preset(e, i);
+            }
         }
         set_text(e.labels[1], if e.smart.is_some() { "Format" } else { "Replace with" });
         if let Some(i) = e.smart {
@@ -578,6 +622,24 @@ unsafe extern "system" fn proc_(h: HWND, msg: u32, wparam: WPARAM, lparam: LPARA
                 let id = (wparam.0 & 0xFFFF) as i32;
                 let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
                 match id {
+                    ID_PRESET if code == CBN_SELCHANGE => ED.with_borrow(|ed| {
+                        let Some(e) = ed else { return };
+                        let Some(i) = e.smart else { return };
+                        let index = SendMessageW(e.preset, CB_GETCURSEL, None, None).0 as usize;
+                        if let Some((_, fmt)) = PRESETS[i].get(index) {
+                            set_text(e.text, fmt);
+                        } else {
+                            let _ = SetFocus(Some(e.text));
+                            SendMessageW(e.text, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+                        }
+                    }),
+                    // Loading a row also sends EN_CHANGE while the editor is mutably borrowed.
+                    ID_TEXT if code == EN_CHANGE => ED.with(|cell| {
+                        let Ok(ed) = cell.try_borrow() else { return };
+                        if let Some(e) = ed.as_ref() && let Some(i) = e.smart {
+                            sync_preset(e, i);
+                        }
+                    }),
                     ID_NEW => clear_form(),
                     ID_SAVE => save(),
                     ID_DELETE => delete(),
