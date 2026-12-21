@@ -41,6 +41,10 @@ Turn off Windows' own "Show text suggestions when typing on the physical keyboar
   "Turn off in <last app>" toggle.
 - **Replacements**: type a trigger, then space/Enter/punctuation. Tick **Secret** for passwords and IDs:
   they're encrypted with your Windows login (DPAPI) and never shown again.
+- **Smart replacements**: select Time, Date or Math in Replacements to change its trigger and format.
+  `!time` uses local time (`%H:%M` or try `%I:%M %p`), and `!date` uses `%Y-%m-%d` (try `%d/%m/%Y`).
+  Finish `!!4x5`, `!!4*5` or `!!(2.5+1)*2` with space, Tab or Enter. Keep expressions space-free.
+  Math uses floating-point arithmetic. Choose `auto` or 0–12 decimal places.
 - **Highlight corrections**: the corrected word flashes for 250 ms, then fades out.
 - **Underlines**: red squiggles under unknown words in the focused text box. Uses UI Automation, so it works in
   Chrome/Edge, Discord and other Electron apps, Notepad, Word; not in games or most terminals. Apps that already

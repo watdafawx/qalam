@@ -135,6 +135,9 @@ impl Engine {
             popup_off_screen: false,
         };
         e.set_config(cfg, secrets);
+        if let Some(en) = e.dicts.get(&Lang::En) {
+            e.learned.remove_mistakes(en);
+        }
         e
     }
 
@@ -481,7 +484,12 @@ impl Engine {
         let hit = [token.as_str(), word.as_str()]
             .into_iter()
             .filter(|t| !t.is_empty())
-            .find_map(|t| self.replacements.get(t).map(|e| (t.chars().count(), e.clone())));
+            .find_map(|t| self.replacements.get(t).map(|e| (t.chars().count(), e.clone())))
+            .or_else(|| {
+                let boundary = !matches!(sep, Sep::Char(c) if !c.is_whitespace());
+                crate::smart::expand(&self.cfg.general.smart, &token, boundary)
+                    .map(|s| (token.chars().count(), s))
+            });
         if let Some((del, expansion)) = hit {
             let mut outs = vec![Out::Backspace(del)];
             for (i, line) in expansion.split('\n').enumerate() {
@@ -499,7 +507,8 @@ impl Engine {
             return Action::Send(outs);
         }
 
-        if word.is_empty() || ctx.password {
+        let prefix = &self.cfg.general.smart[2][0];
+        if word.is_empty() || ctx.password || (!prefix.is_empty() && token.starts_with(prefix)) {
             self.push_sep(sep);
             return Action::Pass;
         }
@@ -546,6 +555,9 @@ impl Engine {
         if w.chars().count() >= 2 && (plain || arabizi_word) && !Learned::is_junk(&w) && !self.forced_typo(&w) && !self.wasd_smash(&w) {
             let (known, days) = match self.dict_for(&w, Ctx::default()) {
                 Some(d) if d.known(&w) => (true, 0),
+                // Repetition alone should never whitelist a likely English typo.
+                Some(d) if d.lang == Lang::En && !arabizi_word && self.learned.get(&w) == 0
+                    && d.near_real_word(&w) && !self.system_knows(&w, Lang::En) => return,
                 // Odd-looking unknown words need one more day of evidence (arabizi has its own spelling rules).
                 Some(d) if !arabizi_word && d.shape_poor(&w) => (false, 3),
                 // One edit from a real word is most likely a typo of it: needs the most evidence.
@@ -709,6 +721,32 @@ mod tests {
     }
 
     #[test]
+    fn old_typo_counts_cannot_override_corrections() {
+        let learned = Learned::parse("improvments 36 20806\n?wwww 2 1 20806\nqalam 10 20806\n!blocked 0\n");
+        let e = Engine::new(learned, Config::default(), []);
+        assert_eq!(e.correction("improvments", Ctx::default()).as_deref(), Some("improvements"));
+        assert_eq!(e.learned.get("qalam"), 10);
+        assert!(!e.learned.serialize().contains("wwww"));
+        assert!(e.learned.serialize().contains("!blocked"));
+    }
+
+    #[test]
+    fn smart_tokens() {
+        let mut e = engine();
+        for (input, result) in [("!!4*5", "20"), ("!!4x5", "20"), ("!!2+3*4", "14"), ("!!(2.5+1)*2", "7")] {
+            assert_eq!(last(&mut e, &format!("{input} ")), Action::Send(vec![
+                Out::Backspace(input.len()), Out::Text(result.into()), Out::Text(" ".into())]));
+        }
+        for input in ["4*5 ", "!!4/0 ", "!!2+ ", "!!2*3."] {
+            e.reset(false);
+            assert_eq!(last(&mut e, input), Action::Pass);
+        }
+        e.reset(false);
+        e.cfg.general.smart[1] = ["@today".into(), "date".into()];
+        assert_eq!(last(&mut e, "@today "), Action::Send(vec![Out::Backspace(6), Out::Text("date".into()), Out::Text(" ".into())]));
+    }
+
+    #[test]
     fn autocorrect_typo_list_and_case() {
         let mut e = engine();
         assert_eq!(
@@ -833,7 +871,7 @@ mod tests {
     }
 
     #[test]
-    fn near_typo_of_real_word_needs_four_days() {
+    fn near_typo_needs_explicit_acceptance() {
         let mut e = engine();
         for day in 0..3 {
             e.learned.day = 20_000 + day;
@@ -842,6 +880,8 @@ mod tests {
         assert_eq!(e.learned.get("friendd"), 0, "still on probation after 3 days");
         e.learned.day = 20_003;
         e.learn("friendd");
+        assert_eq!(e.learned.get("friendd"), 0);
+        e.learned.accept("friendd");
         assert!(e.learned.get("friendd") > 0);
     }
 

@@ -263,6 +263,18 @@ impl Learned {
         }
         l
     }
+    pub fn remove_mistakes(&mut self, en: &Dict) {
+        let keep = |w: &String| matches!(w.as_str(), "ssd" | "wasd" | "www") || !Self::is_junk(w) && !en.typos.contains_key(w)
+            && (!Self::is_wasd(w) || en.known(w));
+        let before = self.counts.len() + self.pending.len();
+        self.counts.retain(|w, _| keep(w));
+        self.pending.retain(|w, _| keep(w));
+        if before != self.counts.len() + self.pending.len() {
+            self.seen.retain(|w, _| self.counts.contains_key(w));
+            self.dirty = true;
+        }
+    }
+
     pub fn serialize(&self) -> String {
         let mut v: Vec<_> = self.counts.iter().collect();
         v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));

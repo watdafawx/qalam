@@ -59,6 +59,7 @@ pub struct Config {
 #[derive(Deserialize, Clone)]
 #[serde(default)]
 pub struct General {
+    pub smart: [[String; 2]; 3],
     pub suggestions: bool,
     pub autocorrect: bool,
     pub min_prefix: usize,
@@ -84,6 +85,7 @@ pub struct General {
 impl Default for General {
     fn default() -> Self {
         General {
+            smart: [["!time", "%H:%M"], ["!date", "%Y-%m-%d"], ["!!", "auto"]].map(|row| row.map(String::from)),
             suggestions: true,
             autocorrect: true,
             min_prefix: 2,
@@ -247,7 +249,7 @@ fn set_key_in(text: &str, table: &str, key: &str, value: &str) -> String {
                 // Keep a trailing comment in the same column.
                 let start = format!("{key} = ");
                 let mut new = format!("{start}{value}");
-                if let Some(h) = line.find('#') {
+                if let Some(h) = line.find('#').filter(|_| key != "smart") {
                     let col = h.max(new.len() + 1);
                     new = format!("{new:<col$}{}", &line[h..]);
                 }
@@ -340,6 +342,17 @@ mod tests {
         assert!(s.contains("[autocorrect] # mine") && s.contains("a = 1"));
         let c: super::Config = toml::from_str(&s).unwrap();
         assert_eq!(c.autocorrect["teh"], "the");
+    }
+
+    #[test]
+    fn smart_settings_round_trip() {
+        use super::Config;
+        let mut rows = Config::default().general.smart;
+        rows[0] = ["#now".into(), "%I:%M %p".into()];
+        let value = toml::Value::try_from(rows.clone()).unwrap().to_string();
+        let text = super::set_key_in("[general]\n", "general", "smart", &value);
+        let text = super::set_key_in(&text, "general", "smart", &value);
+        assert_eq!(toml::from_str::<Config>(&text).unwrap().general.smart, rows);
     }
 
     #[test]

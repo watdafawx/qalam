@@ -42,8 +42,10 @@ struct Editor {
     labels: [HWND; 2],
     font: HFONT,
     rows: Vec<Row>,
+    plain_count: usize,
     /// Trigger of the row being edited (None = adding a new one).
     editing: Option<String>,
+    smart: Option<usize>,
 }
 
 thread_local! {
@@ -228,7 +230,9 @@ unsafe fn create(h: HWND) {
             labels: [l1, l2],
             font,
             rows: Vec::new(),
+            plain_count: 0,
             editing: None,
+            smart: None,
         }));
         reload_rows(None);
         update_buttons();
@@ -317,6 +321,10 @@ fn reload_rows(select: Option<&str>) {
         .chain(config::load_secrets_raw().into_keys().map(|trigger| Row { trigger, text: None }))
         .collect();
     rows.sort_by_key(|r| r.trigger.to_lowercase());
+    let start = rows.len();
+    if let Ok(cfg) = config::load() {
+        rows.extend(cfg.general.smart.into_iter().map(|[trigger, fmt]| Row { trigger, text: Some(fmt) }));
+    }
     // Don't hold the editor state while talking to the list: it calls back into proc_ synchronously.
     let Some(list) = ED.with_borrow(|e| e.as_ref().map(|e| e.list)) else { return };
     unsafe {
@@ -325,7 +333,7 @@ fn reload_rows(select: Option<&str>) {
             let cells = [
                 r.trigger.clone(),
                 r.text.as_deref().map(preview).unwrap_or_else(|| "••••••••".into()),
-                if r.text.is_some() { "Text".into() } else { "Secret".into() },
+                if i >= start { ["Time", "Date", "Math"][i-start].into() } else if r.text.is_some() { "Text".into() } else { "Secret".into() },
             ];
             for (col, cell) in cells.iter().enumerate() {
                 let mut t = wide(cell);
@@ -344,6 +352,7 @@ fn reload_rows(select: Option<&str>) {
     ED.with_borrow_mut(|e| {
         if let Some(e) = e {
             e.rows = rows;
+            e.plain_count = start;
         }
     });
     if let Some(sel) = select {
@@ -372,7 +381,13 @@ fn update_buttons() {
     ED.with_borrow(|e| {
         let Some(e) = e else { return };
         unsafe {
-            let _ = EnableWindow(e.delete, e.editing.is_some());
+            let _ = EnableWindow(e.delete, e.editing.is_some() && e.smart.is_none());
+            let _ = EnableWindow(e.secret, e.smart.is_none());
+        }
+        set_text(e.labels[1], if e.smart.is_some() { "Format" } else { "Replace with" });
+        if let Some(i) = e.smart {
+            set_text(e.hint, ["Local time • %H:%M or %I:%M:%S %p", "Local date • %d/%m/%Y or %b %d, %Y", "Prefix + expression + space. Use auto or 0–12 decimal places."][i]);
+            return;
         }
         let secret_existing =
             e.editing.as_ref().is_some_and(|t| e.rows.iter().any(|r| &r.trigger == t && r.text.is_none()));
@@ -388,6 +403,7 @@ fn on_selected(i: usize) {
         set_text(e.trigger, &trigger);
         set_text(e.text, &text.clone().unwrap_or_default().replace('\n', "\r\n"));
         set_checked(e.secret, text.is_none());
+        e.smart = i.checked_sub(e.plain_count);
         e.editing = Some(trigger);
     });
     update_buttons();
@@ -400,6 +416,7 @@ fn clear_form() {
         set_text(e.text, "");
         set_checked(e.secret, false);
         e.editing = None;
+        e.smart = None;
         unsafe {
             let _ = SetFocus(Some(e.trigger));
         }
@@ -447,6 +464,26 @@ fn save() {
 
     let mut plain = config::load_replacements();
     let mut secrets = config::load_secrets_raw();
+    let Ok(mut cfg) = config::load() else { return alert(h, "Check config.toml before saving."); };
+    let smart = ED.with_borrow(|e| e.as_ref().and_then(|e| e.smart));
+    if cfg.general.smart.iter().enumerate().any(|(i, row)| Some(i) != smart && row[0] == trigger)
+        && (smart.is_some() || editing.as_ref() != Some(&trigger)) {
+        return alert(h, "This trigger belongs to another smart replacement.");
+    }
+    if let Some(i) = smart {
+        if plain.contains_key(&trigger) || secrets.contains_key(&trigger) {
+            return alert(h, "Choose an unused trigger.");
+        }
+        if !qalam::smart::valid(i, &text) {
+            return alert(h, "Invalid format. Check the example below the field.");
+        }
+        cfg.general.smart[i] = [trigger.clone(), text];
+        let value = toml::Value::try_from(cfg.general.smart).unwrap().to_string();
+        if let Err(err) = config::set_general("smart", &value) {
+            return alert(h, &format!("Couldn't save smart replacements: {err}"));
+        }
+        return after_change(Some(&trigger));
+    }
     let renamed_or_new = editing.as_deref() != Some(trigger.as_str());
     if renamed_or_new
         && (plain.contains_key(&trigger) || secrets.contains_key(&trigger))
